@@ -7,6 +7,8 @@ import {
 	type ProvisionedCommunity,
 	ProvisioningRefused,
 	recordOfferedDefaults,
+	recordOfferedDefaultsIfAbsent,
+	type TakenOverCommunity,
 } from "@colibri-social/community";
 import { PERMISSIONS } from "@colibri-social/lexicons";
 import { XrpcError } from "@colibri-social/space";
@@ -15,6 +17,8 @@ import { communityCreatedEvent, communityProgressEvent } from "../announce.js";
 import type { AppContext } from "../context.js";
 import { backfillDefaultRole } from "../heal.js";
 import type { CommunityView, CommunityViews } from "../views/community.js";
+import { handleGetCommunity } from "./community.js";
+import { awaitCommunityProjection, type ProjectionWaitOptions } from "./community-projection.js";
 
 type ProvisionedInput = {
 	name: string;
@@ -131,6 +135,12 @@ const provisioningFailure = (error: unknown): never => {
 				throw new InvalidRequestError(error.message, "AlreadyExists");
 			case "adminUnavailable":
 				throw new InvalidRequestError(error.message, "PdsUnavailable");
+			case "notACommunity":
+				throw new InvalidRequestError(error.message, "NotACommunity");
+			case "forbidden":
+				throw new InvalidRequestError(error.message, "Forbidden");
+			case "appPassword":
+				throw new InvalidRequestError(error.message, "CredentialsRejected");
 		}
 	}
 
@@ -260,6 +270,73 @@ export const handleAdoptCommunity = async (
 	await recordOfferedDefaults(ctx.database, provisioned.did);
 
 	return await announceCommunityCreated(ctx, communities, callerDid, provisioned, input);
+};
+
+export const handleTakeOverCommunity = async (
+	ctx: AppContext,
+	communities: CommunityViews,
+	callerDid: string,
+	input: { did: string; identifier: string; password: string },
+	projection?: ProjectionWaitOptions,
+): Promise<{ community: CommunityView }> => {
+	let pdsEndpoint: string;
+
+	try {
+		pdsEndpoint = await ctx.hosts.hostFor(input.did);
+	} catch (error) {
+		throw new InvalidRequestError(
+			error instanceof Error ? error.message : `could not resolve the PDS for ${input.did}`,
+			"UpstreamFailure",
+		);
+	}
+
+	let taken: TakenOverCommunity;
+
+	try {
+		taken = await ctx.provisioner.takeOver(
+			{
+				did: input.did,
+				pdsEndpoint,
+				identifier: input.identifier,
+				password: input.password,
+				caller: callerDid,
+			},
+			// Before the first registration starts a sweep: until the offered defaults are
+			// recorded, admission grants every member the baseline permissions. A Space this
+			// AppView already manages keeps the set it was offered.
+			{ beforeRegister: () => recordOfferedDefaultsIfAbsent(ctx.database, input.did) },
+		);
+	} catch (error) {
+		if (isCredentialRejection(error)) {
+			throw new InvalidRequestError(
+				"the PDS refused the given identifier and password",
+				"CredentialsRejected",
+			);
+		}
+
+		return provisioningFailure(error);
+	}
+
+	ctx.log.info(
+		{
+			community: input.did,
+			caller: callerDid,
+			repointed: taken.repointed.length,
+			spaces: taken.spaces.length,
+		},
+		"community.takenOver",
+	);
+
+	const indexed = await awaitCommunityProjection(ctx, input.did, callerDid, projection);
+
+	if (!indexed) {
+		throw new InvalidRequestError(
+			"the takeover completed and indexing is still running, so the community is not visible yet; calling again is safe",
+			"IndexingPending",
+		);
+	}
+
+	return await handleGetCommunity(ctx, communities, input.did, callerDid);
 };
 
 export const handleRegisterCredentials = async (

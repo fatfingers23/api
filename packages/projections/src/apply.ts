@@ -241,6 +241,8 @@ export const applyChange = async (deps: ProjectionDeps, change: SpaceChange): Pr
 		return refusal.reason;
 	};
 
+	const replays: ReplayScope[] = [];
+
 	for (const entry of change.puts) {
 		const projector = BY_COLLECTION.get(entry.collection);
 
@@ -274,7 +276,16 @@ export const applyChange = async (deps: ProjectionDeps, change: SpaceChange): Pr
 
 		announceAuthzChange(deps, ref);
 
-		if (deps.admit) await replayRefused(deps, replayScopeFor(ref, entry.value));
+		const scope = replayScopeFor(ref, entry.value);
+
+		if (scope) replays.push(scope);
+	}
+
+	// Replayed once the whole change is applied. A repo arrives sorted by key, so a member
+	// record comes before the roles it names: replayed at the member, the member's earlier
+	// writes would be judged without those roles, and refused for good.
+	if (deps.admit) {
+		for (const scope of replays) await replayRefused(deps, scope);
 	}
 };
 
@@ -347,9 +358,7 @@ const unprojected = async (
 		);
 };
 
-const replayRefused = async (deps: ProjectionDeps, scope: ReplayScope | null): Promise<void> => {
-	if (!scope) return;
-
+const replayRefused = async (deps: ProjectionDeps, scope: ReplayScope): Promise<void> => {
 	const changes = new Map<string, SpaceChange>();
 
 	for (const projector of ADMITTED) {

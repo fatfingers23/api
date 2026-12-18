@@ -1,4 +1,8 @@
-import { CommunityCredentialError, ensureHostRecord } from "@colibri-social/community";
+import {
+	CommunityCredentialError,
+	ensureHostRecord,
+	managedElsewhere,
+} from "@colibri-social/community";
 import { XrpcError } from "@colibri-social/space";
 import { inArray, isNull, or } from "drizzle-orm";
 import type { AppContext } from "../context.js";
@@ -28,6 +32,12 @@ export const backfillHostRecords = async (ctx: AppContext): Promise<void> => {
 
 		try {
 			const host = await ctx.credentials.connect(did);
+
+			if (await managedElsewhere(host, did, ctx.config.appviewDids)) {
+				ctx.log.info({ community: did, code: "ManagedElsewhere" }, "federation.hostRecordSkipped");
+
+				continue;
+			}
 
 			if (await ensureHostRecord(host, appview)) written += 1;
 		} catch (error) {

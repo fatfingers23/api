@@ -9,6 +9,7 @@ import {
 import { tidAt } from "@colibri-social/space";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { admitCommunityWrites } from "./admission.js";
+import { defaultRoleRecord, recordOfferedDefaults } from "./heal.js";
 
 const COMMUNITY = "did:plc:communityxxxxxxxxxxxxxxxxxxx";
 const MEMBER = "did:plc:memberxxxxxxxxxxxxxxxxxxxxx";
@@ -286,6 +287,33 @@ describe("admitCommunityWrites", () => {
 		await synced(memberRecord(MEMBER));
 
 		expect(await messageAuthors()).toEqual([MEMBER]);
+	});
+
+	it("projects a refused message once its author's member record and roles arrive in one change", async () => {
+		await recordOfferedDefaults(deps, COMMUNITY);
+		await synced(channelRecord());
+		await synced(message(MEMBER, "3mry5ybrkzc22"));
+		expect(await messageAuthors()).toEqual([]);
+
+		// A whole repo arrives sorted by key, so a member record comes before the roles it names.
+		await synced({
+			space: SPACES.members,
+			author: COMMUNITY,
+			puts: [
+				...memberRecord(MEMBER, ["3lkmembers"]).puts,
+				...put(
+					SPACES.members,
+					COMMUNITY,
+					"social.colibri.beta.role",
+					"3lkmembers",
+					defaultRoleRecord(0),
+				).puts,
+			],
+			deletes: [],
+		});
+
+		expect(await messageAuthors()).toEqual([MEMBER]);
+		expect(await refusedRkeys()).toEqual([]);
 	});
 
 	it("checks a refused future message against the current time on every replay", async () => {

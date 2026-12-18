@@ -342,6 +342,7 @@ export const createContext = async (config: Config) => {
 		handleDomain: config.COMMUNITY_HANDLE_DOMAIN,
 		appviewService: serviceId(config.APPVIEW_DID, SERVICE_FRAGMENTS.appview),
 		requiresInviteCode: config.PDS_REQUIRES_INVITE,
+		appviewAliases: config.appviewDids.filter((did) => did !== config.APPVIEW_DID),
 		...(config.COMMUNITY_EMAIL_DOMAIN ? { emailDomain: config.COMMUNITY_EMAIL_DOMAIN } : {}),
 	});
 

@@ -125,6 +125,30 @@ describe("spaceRegistry", () => {
 		expect(dropped).toEqual([space]);
 	});
 
+	it("refuses to file a space under a community other than its own authority", async () => {
+		const victim = channelSpace(USER, SPACE_TYPES.channelText, "3lkchannel001");
+
+		await expect(
+			registry().register({ uri: victim, community: COMMUNITY, host: HOST }),
+		).rejects.toThrow(/belongs to/);
+
+		expect(await rows()).toEqual([]);
+		expect(kicked).toEqual([]);
+	});
+
+	it("leaves an existing space's community alone when a mismatched registration is refused", async () => {
+		const space = channelSpace(USER, SPACE_TYPES.channelText, "3lkchannel001");
+
+		await registry().register({ uri: space, community: USER, host: HOST });
+
+		await expect(
+			registry().register({ uri: space, community: COMMUNITY, host: "https://evil.test" }),
+		).rejects.toThrow(/belongs to/);
+
+		expect(await rows()).toMatchObject([{ uri: space, community: USER, host: HOST }]);
+		expect(kicked).toEqual([space]);
+	});
+
 	it("rejects something that is not a space reference rather than storing it", async () => {
 		await expect(
 			registry().register({

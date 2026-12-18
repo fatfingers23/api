@@ -1,30 +1,21 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type Server as HttpServer } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Secp256k1Keypair } from "@atproto/crypto";
-import { SecretBox } from "@colibri-social/community";
 import { COLLECTIONS, communitySpaces, preferencesSpace, SELF } from "@colibri-social/lexicons";
 import { applyChange } from "@colibri-social/projections";
 import { PdsAdmin, PdsClient } from "@colibri-social/space";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { loadConfig } from "../../src/config.js";
-import { type AppContext, createContext } from "../../src/context.js";
 import { createRemoteCommunities } from "../../src/federation/remote-communities.js";
-import { connectPipeline } from "../../src/pipeline.js";
 import { saveActor } from "../../src/polyfill/state.js";
-import { createAppServer } from "../../src/server.js";
 import {
 	adminPassword,
 	createTestUser,
-	handleDomain,
 	pdsUrl,
-	plcUrl,
+	type RunningAppview,
+	startAppview,
 	type UserFixture,
 	unique,
+	waitFor,
 	waitForPds,
+	xrpc,
 } from "./harness.js";
 
 const NS = "social.colibri.beta";
@@ -35,24 +26,6 @@ const routedUrl = process.env.FEDERATION_APPVIEW_URL;
 const routedPort = Number(process.env.FEDERATION_APPVIEW_PORT);
 const routed = Boolean(routedUrl) && Number.isInteger(routedPort) && routedPort > 0;
 
-type RunningAppview = {
-	did: string;
-	url: string;
-	ctx: AppContext;
-	stop: () => Promise<void>;
-	close: () => Promise<void>;
-};
-
-type XrpcAnswer = {
-	status: number;
-	body: Record<string, unknown>;
-};
-
-type XrpcInput = {
-	params?: Record<string, string>;
-	body?: unknown;
-};
-
 type MessageView = {
 	text: string;
 	author: { did: string };
@@ -60,132 +33,6 @@ type MessageView = {
 
 const pds = new PdsClient({ service: pdsUrl });
 const admin = new PdsAdmin(pds.xrpc, { password: adminPassword });
-
-const listen = (server: HttpServer, port: number) => {
-	return new Promise<number>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(port, () => resolve((server.address() as AddressInfo).port));
-	});
-};
-
-const startAppview = async (options: { port: number; publicUrl?: string }) => {
-	const http = createServer();
-	const port = await listen(http, options.port);
-	const url = options.publicUrl ?? `http://localhost:${port}`;
-	const did = `did:web:${encodeURIComponent(new URL(url).host)}`;
-	const directory = mkdtempSync(join(tmpdir(), "colibri-federation-"));
-	const keypair = await Secp256k1Keypair.create({ exportable: true });
-
-	const config = loadConfig({
-		NODE_ENV: "test",
-		LOG_LEVEL: "fatal",
-		APPVIEW_DID: did,
-		PUBLIC_URL: url,
-		SIGNING_KEY: Buffer.from(await keypair.export()).toString("hex"),
-		CREDENTIAL_ENCRYPTION_KEY: SecretBox.generateKeyBase64(),
-		DATABASE_URL: `file:${join(directory, "appview.db")}`,
-		ROLES: "main,api",
-		PDS_URL: pdsUrl,
-		PDS_ADMIN_PASSWORD: adminPassword,
-		PDS_REQUIRES_INVITE: "true",
-		PLC_URL: plcUrl,
-		COMMUNITY_HANDLE_DOMAIN: handleDomain,
-		JETSTREAM_ENABLED: "false",
-		VOICE_ENABLED: "false",
-		COLIBRI_TELEMETRY_DISABLED: "1",
-		BLOB_DISK_CACHE_DIR: join(directory, "blobs"),
-	});
-
-	const ctx = await createContext(config);
-	const server = createAppServer(ctx);
-	const disconnect = connectPipeline({ ctx });
-	let listening = true;
-
-	http.on("request", server.router);
-
-	const stop = async () => {
-		if (!listening) return;
-
-		listening = false;
-
-		await new Promise<void>((resolve) => {
-			http.close(() => resolve());
-			http.closeAllConnections();
-		});
-	};
-
-	return {
-		did,
-		url,
-		ctx,
-		stop,
-		close: async () => {
-			await stop();
-			disconnect();
-			await ctx.close();
-			rmSync(directory, { recursive: true, force: true });
-		},
-	} satisfies RunningAppview;
-};
-
-const serviceToken = async (user: UserFixture, audience: string, lxm: string) => {
-	const { token } = await user.session.run((auth) =>
-		pds.xrpc.query<{ token: string }>(
-			"com.atproto.server.getServiceAuth",
-			{ aud: `${audience}#colibri_appview`, lxm },
-			auth,
-		),
-	);
-
-	return token;
-};
-
-const xrpc = async (
-	target: RunningAppview,
-	user: UserFixture,
-	nsid: string,
-	input: XrpcInput = {},
-): Promise<XrpcAnswer> => {
-	const url = new URL(`/xrpc/${nsid}`, target.url);
-
-	for (const [name, value] of Object.entries(input.params ?? {})) {
-		url.searchParams.set(name, value);
-	}
-
-	const headers: Record<string, string> = {
-		authorization: `Bearer ${await serviceToken(user, target.did, nsid)}`,
-	};
-
-	if (input.body !== undefined) headers["content-type"] = "application/json";
-
-	const response = await fetch(url, {
-		method: input.body === undefined ? "GET" : "POST",
-		headers,
-		body: input.body === undefined ? undefined : JSON.stringify(input.body),
-	});
-
-	const text = await response.text();
-
-	return { status: response.status, body: text ? JSON.parse(text) : {} };
-};
-
-const waitFor = async <T>(
-	check: () => Promise<T | undefined>,
-	what: string,
-	timeoutMs = 30_000,
-): Promise<T> => {
-	const deadline = Date.now() + timeoutMs;
-
-	while (Date.now() < deadline) {
-		const value = await check();
-
-		if (value !== undefined) return value;
-
-		await new Promise((resolve) => setTimeout(resolve, 250));
-	}
-
-	throw new Error(`timed out waiting for ${what}`);
-};
 
 const declareAppviews = (user: UserFixture, appviews: string[]) => {
 	return pds.putRepoRecord(user.session, {

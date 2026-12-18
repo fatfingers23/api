@@ -1,3 +1,4 @@
+import { XrpcError } from "./errors.js";
 import { type Auth, XrpcClient } from "./http.js";
 import { type HostSession, PdsSession, type SessionCredentials } from "./session.js";
 import type { SpaceRefString } from "./space-ref.js";
@@ -208,15 +209,65 @@ export class PdsClient {
 
 	listSpaces(
 		session: HostSession,
-		filter: { spaceDid: string; spaceType: string },
-	): Promise<{ spaces: Array<{ space: string }> }> {
+		filter: { spaceDid: string; spaceType: string; limit?: number; cursor?: string },
+	): Promise<{ spaces: Array<{ space: string }>; cursor?: string }> {
 		return session.run((auth) =>
-			this.xrpc.query<{ spaces: Array<{ space: string }> }>(
+			this.xrpc.query<{ spaces: Array<{ space: string }>; cursor?: string }>(
 				"com.atproto.space.listSpaces",
 				filter,
 				auth,
 			),
 		);
+	}
+
+	async allSpaces(
+		session: HostSession,
+		filter: { spaceDid: string; spaceType: string },
+	): Promise<string[]> {
+		const spaces: string[] = [];
+		let cursor: string | undefined;
+
+		do {
+			const page = await this.listSpaces(session, { ...filter, cursor });
+
+			spaces.push(...page.spaces.map((entry) => entry.space));
+			cursor = page.cursor;
+		} while (cursor);
+
+		return spaces;
+	}
+
+	async getRecord<T>(
+		session: HostSession,
+		params: { space: SpaceRefString; repo: string; collection: string; rkey: string },
+	): Promise<{ cid: string; value: T } | null> {
+		try {
+			const record = await session.run((auth) =>
+				this.xrpc.query<{ cid: string; value: T }>("com.atproto.space.getRecord", params, auth),
+			);
+
+			return { cid: record.cid, value: record.value };
+		} catch (error) {
+			if (error instanceof XrpcError && error.code === "RecordNotFound") return null;
+
+			throw error;
+		}
+	}
+
+	listRecords<T>(
+		session: HostSession,
+		params: {
+			space: SpaceRefString;
+			repo: string;
+			collection?: string;
+			limit?: number;
+			cursor?: string;
+		},
+	): Promise<{
+		records: Array<{ collection: string; rkey: string; cid: string; value: T }>;
+		cursor?: string;
+	}> {
+		return session.run((auth) => this.xrpc.query("com.atproto.space.listRecords", params, auth));
 	}
 
 	createSpace(

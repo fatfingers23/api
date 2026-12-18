@@ -1,0 +1,84 @@
+{
+	"lexicon": 1,
+	"id": "social.colibri.beta.community.takeOver",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Takes over an existing Space: this AppView takes custody of an account that is already a community on another AppView, and moves that community here. The caller must already be an owner or administrator of it, and roles are not changed. No spaces are created and nothing is seeded. The account keeps its own DID, handle and PDS. Change the account's password before calling so the previous AppView's stored credentials stop working.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["did", "identifier", "password"],
+					"properties": {
+						"did": {
+							"type": "string",
+							"format": "did",
+							"description": "The account to take over. The credentials must authenticate as this exact DID, which is what proves the caller controls it."
+						},
+						"identifier": {
+							"type": "string",
+							"description": "The identifier used to authenticate with the account's PDS, such as its handle or DID."
+						},
+						"password": {
+							"type": "string",
+							"description": "The account's password. An app password is not enough: minting a delegation token requires full access. Change the password before calling so the previous AppView's stored credentials stop working."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["community"],
+					"properties": {
+						"community": {
+							"type": "ref",
+							"ref": "social.colibri.beta.community.defs#communityView",
+							"description": "The community now served by this AppView."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "AuthRequired",
+					"description": "The request is missing, malformed, or unverifiable service auth."
+				},
+				{
+					"name": "InvalidRequest",
+					"description": "The arguments are inconsistent or malformed beyond schema validation."
+				},
+				{
+					"name": "CredentialsRejected",
+					"description": "The PDS refused the given identifier and password."
+				},
+				{
+					"name": "IdentityMismatch",
+					"description": "The credentials authenticate a different account than the DID given."
+				},
+				{
+					"name": "NotACommunity",
+					"description": "The account does not have the four community spaces and a community record."
+				},
+				{
+					"name": "Forbidden",
+					"description": "The caller is not an owner or administrator of this community according to its own records."
+				},
+				{
+					"name": "SpacesUnsupported",
+					"description": "The account's PDS does not implement the com.atproto.space policy methods, so it cannot host community spaces."
+				},
+				{
+					"name": "UpstreamFailure",
+					"description": "A PDS or third-party call the AppView depends on failed."
+				},
+				{
+					"name": "IndexingPending",
+					"description": "The takeover completed on the PDS and this AppView is still indexing the community, so the view is not ready yet. Calling again is safe."
+				}
+			]
+		}
+	}
+}

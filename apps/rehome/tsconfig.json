@@ -1,0 +1,21 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"rootDir": "src",
+		"outDir": "dist",
+		"tsBuildInfoFile": "dist/.tsbuildinfo"
+	},
+	"include": ["src/**/*"],
+	"exclude": ["src/**/*.test.ts", "dist"],
+	"references": [
+		{
+			"path": "../../packages/community"
+		},
+		{
+			"path": "../../packages/identity"
+		},
+		{
+			"path": "../../packages/space"
+		}
+	]
+}

@@ -45,6 +45,7 @@ export * as reorderCategories from "./community/reorderCategories.js";
 export * as setHostRateLimitKey from "./community/setHostRateLimitKey.js";
 export * as setMemberRoles from "./community/setMemberRoles.js";
 export * as settings from "./community/settings.js";
+export * as takeOver from "./community/takeOver.js";
 export * as transferOwnership from "./community/transferOwnership.js";
 export * as unban from "./community/unban.js";
 export * as undismissApplication from "./community/undismissApplication.js";

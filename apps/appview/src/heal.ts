@@ -1,5 +1,6 @@
 import {
 	CommunityCredentialError,
+	type CommunityWriter,
 	ensureDefaultRole,
 	healOwnerPermissions,
 	healPermissionOverrides,
@@ -8,6 +9,7 @@ import { COLLECTIONS } from "@colibri-social/lexicons";
 import { XrpcError } from "@colibri-social/space";
 import { roleEvent } from "./announce.js";
 import type { AppContext } from "./context.js";
+import { ManagedElsewhereError, type SweepWriter, sweepWriter } from "./managed-elsewhere.js";
 
 const failureCode = (error: unknown): string => {
 	if (error instanceof CommunityCredentialError) return error.failure;
@@ -16,13 +18,17 @@ const failureCode = (error: unknown): string => {
 	return "Unknown";
 };
 
-const healOverrides = async (ctx: AppContext, community: string): Promise<void> => {
+const healOverrides = async (
+	ctx: AppContext,
+	community: string,
+	writer: CommunityWriter = ctx.writer,
+): Promise<void> => {
 	const healed = await healPermissionOverrides(
 		{
 			db: ctx.database.db,
 			tables: ctx.database.tables,
 			loader: ctx.loader,
-			writer: ctx.writer,
+			writer,
 		},
 		community,
 	);
@@ -34,32 +40,46 @@ const healOverrides = async (ctx: AppContext, community: string): Promise<void> 
 
 const backfills = new Map<string, Promise<void>>();
 
-export const backfillDefaultRole = (ctx: AppContext, community: string): Promise<void> => {
+export const backfillDefaultRole = (
+	ctx: AppContext,
+	community: string,
+	sweep?: SweepWriter,
+): Promise<void> => {
 	const running = backfills.get(community);
 
 	if (running) return running;
 
-	const pending = runDefaultRoleBackfill(ctx, community).finally(() => backfills.delete(community));
+	const pending = runDefaultRoleBackfill(ctx, community, sweep).finally(() =>
+		backfills.delete(community),
+	);
 
 	backfills.set(community, pending);
 
 	return pending;
 };
 
-const runDefaultRoleBackfill = async (ctx: AppContext, community: string): Promise<void> => {
+const runDefaultRoleBackfill = async (
+	ctx: AppContext,
+	community: string,
+	sweep?: SweepWriter,
+): Promise<void> => {
+	const writer = sweep?.writer ?? ctx.writer;
+
 	try {
 		const backfill = await ensureDefaultRole(
 			{
 				db: ctx.database.db,
 				tables: ctx.database.tables,
 				loader: ctx.loader,
-				writer: ctx.writer,
+				writer,
 			},
 			community,
 		);
 
+		if (sweep?.skipped()) return;
+
 		if (!backfill) {
-			await healOverrides(ctx, community);
+			await healOverrides(ctx, community, writer);
 
 			return;
 		}
@@ -89,7 +109,9 @@ const runDefaultRoleBackfill = async (ctx: AppContext, community: string): Promi
 						: "DefaultRoleRepaired",
 		};
 
-		await healOverrides(ctx, community);
+		await healOverrides(ctx, community, writer);
+
+		if (sweep?.skipped()) return;
 
 		if (backfill.failedMembers > 0) {
 			ctx.log.warn(
@@ -102,6 +124,8 @@ const runDefaultRoleBackfill = async (ctx: AppContext, community: string): Promi
 
 		ctx.log.info(detail, "heal.defaultRole");
 	} catch (error) {
+		if (error instanceof ManagedElsewhereError) return;
+
 		const code = failureCode(error);
 
 		if (error instanceof CommunityCredentialError) {
@@ -120,16 +144,24 @@ export const healOwnerRolePermissions = async (ctx: AppContext): Promise<void> =
 		.from(ctx.database.tables.communities);
 
 	for (const { did } of rows) {
-		try {
-			const healed = await healOwnerPermissions({ loader: ctx.loader, writer: ctx.writer }, did);
+		const sweep = sweepWriter(ctx, did);
 
-			if (healed.length > 0) {
+		try {
+			const healed = await healOwnerPermissions({ loader: ctx.loader, writer: sweep.writer }, did);
+
+			if (healed.length > 0 && !sweep.skipped()) {
 				ctx.log.info({ community: did, roles: healed }, "heal.ownerPermissions");
 			}
 		} catch (error) {
-			ctx.log.warn({ community: did, err: error }, "heal.ownerPermissionsFailed");
+			if (!sweep.skipped()) {
+				ctx.log.warn({ community: did, err: error }, "heal.ownerPermissionsFailed");
+			}
 		}
 
-		await backfillDefaultRole(ctx, did);
+		if (!sweep.skipped()) await backfillDefaultRole(ctx, did, sweep);
+
+		if (sweep.skipped()) {
+			ctx.log.info({ community: did, code: "ManagedElsewhere" }, "heal.ownerPermissionsSkipped");
+		}
 	}
 };

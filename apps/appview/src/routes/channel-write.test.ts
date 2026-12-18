@@ -73,11 +73,20 @@ beforeEach(async () => {
 
 	ctx = {
 		announce: silentAnnouncer,
-		config: { PUBLIC_URL: "https://appview.test", SIGNING_KEY: "abcdef0123456789" },
+		config: {
+			PUBLIC_URL: "https://appview.test",
+			SIGNING_KEY: "abcdef0123456789",
+			appviewDids: ["did:web:appview.test"],
+		},
 		database,
 		log: { info: () => undefined, warn: () => undefined },
 		writer: fakeWriter(),
-		credentials: { connect: async () => ({}) },
+		credentials: {
+			connect: async () => ({
+				session: {},
+				pds: { getSpace: async () => ({ policy: { $type: "com.atproto.memberspace.policy" } }) },
+			}),
+		},
 		provisioner: { deleteChannel: async () => undefined },
 		loader: new CommunityLoader({ db: database.db, tables: database.tables }),
 	} as unknown as AppContext;

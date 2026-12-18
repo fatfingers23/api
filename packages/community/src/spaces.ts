@@ -33,6 +33,10 @@ export const spaceRegistry = ({
 		register: async ({ uri, community, host }) => {
 			const { authority, spaceType, skey } = parseSpaceRef(uri);
 
+			if (community !== null && authority !== community) {
+				throw new Error(`${uri} belongs to ${authority}, not to the community ${community}`);
+			}
+
 			const row = {
 				uri,
 				authority,

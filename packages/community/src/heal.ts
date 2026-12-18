@@ -80,15 +80,19 @@ export const DEFAULT_ROLE_PERMISSIONS: readonly string[] = [
 	"voice.chat",
 ];
 
-export const recordOfferedDefaults = async (
-	deps: Pick<DefaultRoleDeps, "db" | "tables">,
-	community: string,
-): Promise<void> => {
-	const row = {
+const offeredDefaultsRow = (community: string) => {
+	return {
 		key: offeredDefaultsKey(community),
 		value: JSON.stringify(DEFAULT_ROLE_PERMISSIONS),
 		updatedAt: new Date().toISOString(),
 	};
+};
+
+export const recordOfferedDefaults = async (
+	deps: Pick<DefaultRoleDeps, "db" | "tables">,
+	community: string,
+): Promise<void> => {
+	const row = offeredDefaultsRow(community);
 
 	await deps.db
 		.insert(deps.tables.serviceState)
@@ -97,6 +101,16 @@ export const recordOfferedDefaults = async (
 			target: deps.tables.serviceState.key,
 			set: { value: row.value, updatedAt: row.updatedAt },
 		});
+};
+
+export const recordOfferedDefaultsIfAbsent = async (
+	deps: Pick<DefaultRoleDeps, "db" | "tables">,
+	community: string,
+): Promise<void> => {
+	await deps.db
+		.insert(deps.tables.serviceState)
+		.values(offeredDefaultsRow(community))
+		.onConflictDoNothing({ target: deps.tables.serviceState.key });
 };
 
 export const lowestRolePosition = (roles: ReadonlyArray<Pick<RoleState, "position">>): number => {

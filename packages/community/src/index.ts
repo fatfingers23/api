@@ -20,4 +20,5 @@ export * from "./provisioning.js";
 export * from "./purge.js";
 export * from "./rate-limit-keys.js";
 export * from "./spaces.js";
+export * from "./takeover.js";
 export * from "./writes.js";

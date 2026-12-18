@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { createServer as createHttpServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Secp256k1Keypair, sha256 } from "@atproto/crypto";
 import { createServer as createXrpcServer } from "@atproto/xrpc-server";
 import { type Database, openTestDatabase } from "@colibri-social/appview-db";
@@ -34,13 +37,16 @@ import {
 import { RepoSync } from "@colibri-social/space-sync";
 import { pino } from "pino";
 import { authVerifiers } from "../../src/auth.js";
-import type { AppContext } from "../../src/context.js";
+import { loadConfig } from "../../src/config.js";
+import { type AppContext, createContext } from "../../src/context.js";
+import { connectPipeline } from "../../src/pipeline.js";
 import { registerProtocolRoutes } from "../../src/routes/protocol.js";
+import { createAppServer } from "../../src/server.js";
 
 export const pdsUrl = process.env.PDS_URL ?? "http://127.0.0.1:3001";
 export const adminPassword = process.env.PDS_ADMIN_PASSWORD ?? "admin";
 export const plcUrl = process.env.PLC_URL ?? "http://127.0.0.1:2582";
-export const handleDomain = process.env.PDS_HANDLE_DOMAIN ?? "test";
+const handleDomain = process.env.PDS_HANDLE_DOMAIN ?? "test";
 
 export const unique = (prefix: string) => {
 	return `${prefix}${randomBytes(4).toString("hex")}`;
@@ -214,6 +220,208 @@ export const createTestUser = async (
 	const session = await pds.login({ identifier: handle, password });
 
 	return { did: account.did, handle, password, session };
+};
+
+export type RunningAppview = {
+	did: string;
+	url: string;
+	ctx: AppContext;
+	stop: () => Promise<void>;
+	close: () => Promise<void>;
+};
+
+export type AppviewOptions = {
+	port: number;
+	/** A did:web AppView served at this URL. Defaults to http://localhost:<port>. */
+	publicUrl?: string;
+	/**
+	 * A did:plc AppView whose service endpoints are http://host.docker.internal:<port>,
+	 * so the Compose PDS can call it back: checkAccess, sync registration, notifications.
+	 */
+	plc?: boolean;
+	/** Whether the AppView holds the PDS admin password. Defaults to true. */
+	pdsAdmin?: boolean;
+};
+
+const listen = (server: HttpServer, port: number, host?: string) => {
+	return new Promise<number>((resolve, reject) => {
+		const listening = () => {
+			return resolve((server.address() as AddressInfo).port);
+		};
+
+		server.once("error", reject);
+
+		if (host) {
+			server.listen(port, host, listening);
+		} else {
+			server.listen(port, listening);
+		}
+	});
+};
+
+const didWebFor = (url: string): string => {
+	return `did:web:${encodeURIComponent(new URL(url).host)}`;
+};
+
+const appviewIdentity = async (options: AppviewOptions, port: number) => {
+	if (options.plc) {
+		const { did, keypair } = await registerAppviewDid({ plcUrl, port });
+
+		return {
+			did,
+			keypair,
+			url: `http://127.0.0.1:${port}`,
+			publicUrl: `http://host.docker.internal:${port}`,
+		};
+	}
+
+	const url = options.publicUrl ?? `http://localhost:${port}`;
+
+	return {
+		did: didWebFor(url),
+		keypair: await Secp256k1Keypair.create({ exportable: true }),
+		url,
+		publicUrl: url,
+	};
+};
+
+/** A full AppView in this process, as production builds it, with its own database. */
+export const startAppview = async (options: AppviewOptions): Promise<RunningAppview> => {
+	const http = createHttpServer();
+	const port = await listen(http, options.port, options.plc ? "0.0.0.0" : undefined);
+	const identity = await appviewIdentity(options, port);
+	const directory = mkdtempSync(join(tmpdir(), "colibri-appview-"));
+
+	const loaded = loadConfig({
+		NODE_ENV: "test",
+		LOG_LEVEL: "fatal",
+		APPVIEW_DID: didWebFor(identity.publicUrl),
+		PUBLIC_URL: identity.publicUrl,
+		SIGNING_KEY: Buffer.from(await identity.keypair.export()).toString("hex"),
+		CREDENTIAL_ENCRYPTION_KEY: SecretBox.generateKeyBase64(),
+		DATABASE_URL: `file:${join(directory, "appview.db")}`,
+		ROLES: "main,api",
+		PDS_URL: pdsUrl,
+		...(options.pdsAdmin === false ? {} : { PDS_ADMIN_PASSWORD: adminPassword }),
+		PDS_REQUIRES_INVITE: "true",
+		PLC_URL: plcUrl,
+		COMMUNITY_HANDLE_DOMAIN: handleDomain,
+		JETSTREAM_ENABLED: "false",
+		VOICE_ENABLED: "false",
+		COLIBRI_TELEMETRY_DISABLED: "1",
+		BLOB_DISK_CACHE_DIR: join(directory, "blobs"),
+	});
+
+	// The config accepts only a did:web, and the PDS container resolves a did:web over https
+	// unless its host is localhost, which inside the container is the container itself. So a
+	// did:plc AppView is configured as a did:web and its registered did:plc swapped in after
+	// validation. Past the config the AppView treats its DID as an opaque string.
+	const config = options.plc
+		? { ...loaded, APPVIEW_DID: identity.did, appviewDids: [identity.did] }
+		: loaded;
+
+	const ctx = await createContext(config);
+	const server = createAppServer(ctx);
+	const disconnect = connectPipeline({ ctx });
+	let listening = true;
+
+	http.on("request", server.router);
+
+	const stop = async () => {
+		if (!listening) return;
+
+		listening = false;
+
+		await new Promise<void>((resolve) => {
+			http.close(() => resolve());
+			http.closeAllConnections();
+		});
+	};
+
+	return {
+		did: identity.did,
+		url: identity.url,
+		ctx,
+		stop,
+		close: async () => {
+			await stop();
+			disconnect();
+			await ctx.close();
+			rmSync(directory, { recursive: true, force: true });
+		},
+	};
+};
+
+type XrpcAnswer = {
+	status: number;
+	body: Record<string, unknown>;
+};
+
+type XrpcInput = {
+	params?: Record<string, string>;
+	body?: unknown;
+};
+
+const userPds = new PdsClient({ service: pdsUrl });
+
+const serviceToken = async (user: UserFixture, audience: string, lxm: string) => {
+	const { token } = await user.session.run((auth) =>
+		userPds.xrpc.query<{ token: string }>(
+			"com.atproto.server.getServiceAuth",
+			{ aud: `${audience}#colibri_appview`, lxm },
+			auth,
+		),
+	);
+
+	return token;
+};
+
+/** Calls an AppView method as `user`, with a service auth token from the user's PDS. */
+export const xrpc = async (
+	target: RunningAppview,
+	user: UserFixture,
+	nsid: string,
+	input: XrpcInput = {},
+): Promise<XrpcAnswer> => {
+	const url = new URL(`/xrpc/${nsid}`, target.url);
+
+	for (const [name, value] of Object.entries(input.params ?? {})) {
+		url.searchParams.set(name, value);
+	}
+
+	const headers: Record<string, string> = {
+		authorization: `Bearer ${await serviceToken(user, target.did, nsid)}`,
+	};
+
+	if (input.body !== undefined) headers["content-type"] = "application/json";
+
+	const response = await fetch(url, {
+		method: input.body === undefined ? "GET" : "POST",
+		headers,
+		body: input.body === undefined ? undefined : JSON.stringify(input.body),
+	});
+
+	const text = await response.text();
+
+	return { status: response.status, body: text ? JSON.parse(text) : {} };
+};
+
+export const waitFor = async <T>(
+	check: () => Promise<T | undefined>,
+	what: string,
+	timeoutMs = 30_000,
+): Promise<T> => {
+	const deadline = Date.now() + timeoutMs;
+
+	while (Date.now() < deadline) {
+		const value = await check();
+
+		if (value !== undefined) return value;
+
+		await new Promise((resolve) => setTimeout(resolve, 250));
+	}
+
+	throw new Error(`timed out waiting for ${what}`);
 };
 
 export type Harness = Awaited<ReturnType<typeof createHarness>>;

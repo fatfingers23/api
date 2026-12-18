@@ -19,6 +19,7 @@
 		{ "path": "./apps/appview" },
 		{ "path": "./apps/migrate" },
 		{ "path": "./apps/admin" },
+		{ "path": "./apps/rehome" },
 		{ "path": "./apps/bridge" }
 	]
 }

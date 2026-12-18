@@ -5,6 +5,7 @@ import { XrpcError } from "@colibri-social/space";
 import { and, eq, inArray } from "drizzle-orm";
 import { categoryEvent } from "./announce.js";
 import type { AppContext } from "./context.js";
+import { sweepWriter } from "./managed-elsewhere.js";
 import { categoryFields, categoryRecord } from "./routes/category-record.js";
 
 export type CategoryRow = Schema["categories"]["$inferSelect"];
@@ -232,12 +233,20 @@ export const healCategoryOrders = async (ctx: AppContext): Promise<number> => {
 	let failed = 0;
 
 	for (const [community, rows] of byCommunity) {
+		const sweep = sweepWriter(ctx, community);
+
 		for (const category of rows) {
 			try {
-				const result = await repairCategoryOrder(ctx, ctx.writer, community, category);
+				const result = await repairCategoryOrder(ctx, sweep.writer, community, category);
 
 				if (result.repaired) repaired += 1;
 			} catch (error) {
+				if (sweep.skipped()) {
+					ctx.log.info({ community, code: "ManagedElsewhere" }, "heal.categoryOrdersSkipped");
+
+					break;
+				}
+
 				failed += 1;
 
 				ctx.log.warn(

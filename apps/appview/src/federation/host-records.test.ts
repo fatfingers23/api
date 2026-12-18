@@ -13,6 +13,7 @@ let database: TestDatabase;
 let written: string[];
 let published: Map<string, string>;
 let held: Set<string>;
+let managing: Map<string, string>;
 let log: { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> };
 
 const insertCommunity = (did: string, managingApp: string | null) => {
@@ -32,6 +33,20 @@ const hostFor = (did: string): CommunityHost => {
 	return {
 		session: { did, handle: did, run: vi.fn() },
 		pds: {
+			getSpace: async () => {
+				const app = managing.get(did);
+
+				if (!app) {
+					throw new XrpcError(404, "SpaceNotFound", "gone", "com.atproto.space.getSpace");
+				}
+
+				return {
+					policy: {
+						$type: "com.atproto.managedspace.policy",
+						managingApp: `${app}#colibri_appview`,
+					},
+				};
+			},
 			getPublicRecord: async () => {
 				const managingApp = published.get(did);
 
@@ -74,6 +89,7 @@ beforeEach(async () => {
 	written = [];
 	published = new Map();
 	held = new Set();
+	managing = new Map();
 	log = { info: vi.fn(), warn: vi.fn() };
 });
 
@@ -121,6 +137,60 @@ describe("backfillHostRecords", () => {
 
 		expect(log.warn).toHaveBeenCalledWith(
 			{ community: "did:plc:broken", code: "Forbidden" },
+			"federation.hostRecordFailed",
+		);
+	});
+
+	it("skips a community whose PDS says another app manages it", async () => {
+		await insertCommunity("did:plc:moved", OURS);
+		held = new Set(["did:plc:moved"]);
+		managing.set("did:plc:moved", "did:web:other.example");
+
+		await backfillHostRecords(context());
+
+		expect(written).toEqual([]);
+
+		expect(log.info).toHaveBeenCalledWith(
+			{ community: "did:plc:moved", code: "ManagedElsewhere" },
+			"federation.hostRecordSkipped",
+		);
+	});
+
+	it("still writes when the PDS names our primary DID or an alias", async () => {
+		await insertCommunity("did:plc:primary", OURS);
+		await insertCommunity("did:plc:alias", OURS);
+		held = new Set(["did:plc:primary", "did:plc:alias"]);
+		managing.set("did:plc:primary", OURS);
+		managing.set("did:plc:alias", ALIAS);
+
+		await backfillHostRecords(context());
+
+		expect(written.sort()).toEqual(["did:plc:alias", "did:plc:primary"]);
+		expect(log.info).not.toHaveBeenCalledWith(expect.anything(), "federation.hostRecordSkipped");
+	});
+
+	it("logs and moves on, without writing, when the policy cannot be read", async () => {
+		await insertCommunity("did:plc:unreadable", OURS);
+		held = new Set(["did:plc:unreadable"]);
+
+		const base = context();
+
+		base.credentials.connect = async (did: string) => {
+			const host = hostFor(did);
+
+			host.pds.getSpace = async () => {
+				throw new XrpcError(500, "InternalServerError", "boom", "com.atproto.space.getSpace");
+			};
+
+			return host;
+		};
+
+		await backfillHostRecords(base);
+
+		expect(written).toEqual([]);
+
+		expect(log.warn).toHaveBeenCalledWith(
+			{ community: "did:plc:unreadable", code: "InternalServerError" },
 			"federation.hostRecordFailed",
 		);
 	});

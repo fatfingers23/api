@@ -34,6 +34,7 @@ import {
 	handleAdoptCommunity,
 	handleCreateCommunity,
 	handleRegisterCredentials,
+	handleTakeOverCommunity,
 } from "./community-provision.js";
 import { forbidden, requireCommunity } from "./community-write-shared.js";
 import { credentialsUnavailable } from "./failures.js";
@@ -370,6 +371,14 @@ export const registerCommunityWriteRoutes = ({ server, ctx, auth }: RouteDeps): 
 
 			return { encoding: "application/json" as const, body };
 		},
+	});
+
+	route(server, social.colibri.beta.community.takeOver, {
+		auth: auth.required,
+		handler: async ({ input, auth: caller }) => ({
+			encoding: "application/json" as const,
+			body: await handleTakeOverCommunity(ctx, communities, caller.credentials.did, input.body),
+		}),
 	});
 
 	route(server, social.colibri.beta.community.registerCredentials, {

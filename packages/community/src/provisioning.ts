@@ -16,6 +16,7 @@ import {
 	type PdsAdmin,
 	type PdsClient,
 	type SpacePolicy,
+	type SpaceRefString,
 	XrpcError,
 } from "@colibri-social/space";
 import type { PermissionOverride } from "./authz.js";
@@ -24,6 +25,13 @@ import { generateHandlePrefix, generatePassword } from "./crypto.js";
 import { defaultRoleRecord } from "./heal.js";
 import { writeHostRecord } from "./host-record.js";
 import type { SpaceRegistry } from "./spaces.js";
+import {
+	callerMayTakeOver,
+	ForeignSpaceListed,
+	inventorySpace,
+	isCommunity,
+	repointPlan,
+} from "./takeover.js";
 
 export type ProvisionStep =
 	| "verifyingCredentials"
@@ -66,6 +74,31 @@ export type AdoptRequest = {
 
 export type AuthorizedAdoptRequest = Omit<AdoptRequest, "pdsEndpoint" | "identifier" | "password">;
 
+export type TakeOverRequest = {
+	did: string;
+	pdsEndpoint: string;
+	identifier: string;
+	password: string;
+	caller: string;
+};
+
+export type TakeOverHooks = {
+	/**
+	 * Runs once the credentials are stored and the records repointed, before any space is
+	 * registered. Registering starts the sweeps, and what they admit depends on state the
+	 * caller may need in place first. If it throws, takeOver fails and keeps the credentials,
+	 * so a rerun resumes.
+	 */
+	beforeRegister?: () => Promise<void>;
+};
+
+export type TakenOverCommunity = {
+	did: string;
+	handle: string;
+	spaces: string[];
+	repointed: string[];
+};
+
 export type ProvisionedCommunity = {
 	did: string;
 	handle: string;
@@ -82,6 +115,7 @@ export type ProvisionerDeps = {
 	spaces: SpaceRegistry;
 	handleDomain: string;
 	appviewService: string;
+	appviewAliases?: readonly string[];
 	requiresInviteCode?: boolean;
 	emailDomain?: string;
 	now?: () => Date;
@@ -89,7 +123,13 @@ export type ProvisionerDeps = {
 
 export class ProvisioningRefused extends Error {
 	constructor(
-		readonly reason: "identityMismatch" | "alreadyASpaceCommunity" | "adminUnavailable",
+		readonly reason:
+			| "identityMismatch"
+			| "alreadyASpaceCommunity"
+			| "adminUnavailable"
+			| "notACommunity"
+			| "forbidden"
+			| "appPassword",
 		message: string,
 	) {
 		super(message);
@@ -119,6 +159,34 @@ const isSpaceAlreadyCreated = (error: unknown): boolean => {
 		error.status < 500 &&
 		/exists/i.test(`${error.code} ${error.message}`)
 	);
+};
+
+const isBadTokenScope = (error: unknown): boolean => {
+	return (
+		error instanceof XrpcError &&
+		error.code === "InvalidToken" &&
+		error.message.includes("Bad token scope")
+	);
+};
+
+const refuseAppPassword = (error: unknown): never => {
+	if (!isBadTokenScope(error)) throw error;
+
+	throw new ProvisioningRefused(
+		"appPassword",
+		"the account's full password is required; an app password is not enough to take over a community",
+	);
+};
+
+const refuseInventory = (error: unknown): never => {
+	if (error instanceof ForeignSpaceListed) {
+		throw new ProvisioningRefused(
+			"notACommunity",
+			`the PDS of ${error.did} listed a space that does not belong to this account (${error.space}), so it cannot be taken over`,
+		);
+	}
+
+	return refuseAppPassword(error);
 };
 
 export class CommunityProvisioner {
@@ -254,6 +322,92 @@ export class CommunityProvisioner {
 				}),
 			onProgress,
 		);
+	}
+
+	async takeOver(request: TakeOverRequest, hooks: TakeOverHooks = {}): Promise<TakenOverCommunity> {
+		const pds = this.deps.credentials.clientFor(request.pdsEndpoint);
+
+		const session = await pds.login({
+			identifier: request.identifier,
+			password: request.password,
+		});
+
+		if (session.did !== request.did) {
+			throw new ProvisioningRefused(
+				"identityMismatch",
+				`those credentials authenticate ${session.did}, not ${request.did}`,
+			);
+		}
+
+		const host: CommunityHost = { pds, session };
+
+		const inventory = await inventorySpace(host, request.did).catch(refuseInventory);
+
+		if (!isCommunity(inventory)) {
+			throw new ProvisioningRefused(
+				"notACommunity",
+				`${request.did} does not hold a complete community, so it cannot be taken over`,
+			);
+		}
+
+		const permitted = await callerMayTakeOver(host, request.did, request.caller).catch(
+			refuseAppPassword,
+		);
+
+		if (!permitted) {
+			throw new ProvisioningRefused(
+				"forbidden",
+				`${request.caller} is not an owner or administrator of ${request.did}`,
+			);
+		}
+
+		const plan = repointPlan(inventory, {
+			did: this.appviewDid,
+			aliases: this.deps.appviewAliases ?? [],
+		});
+
+		await this.deps.credentials.store({
+			community: request.did,
+			pdsEndpoint: request.pdsEndpoint,
+			identifier: request.identifier,
+			password: request.password,
+			source: "registered",
+		});
+
+		for (const space of plan.policies) {
+			await pds.updateSpace(session, {
+				space: space as SpaceRefString,
+				policy: managedspacePolicy(this.deps.appviewService),
+			});
+		}
+
+		if (plan.communityRecord && inventory.community) {
+			await pds.putRecord(session, {
+				space: communitySpaces(request.did).profile,
+				collection: COLLECTIONS.community,
+				rkey: SELF,
+				record: { ...inventory.community, managingApp: this.appviewDid },
+			});
+		}
+
+		await hooks.beforeRegister?.();
+
+		for (const space of inventory.spaces) {
+			await this.deps.spaces.register({
+				uri: space.uri,
+				community: request.did,
+				host: pds.service,
+			});
+		}
+
+		if (plan.hostRecord) await writeHostRecord(host, this.appviewDid, this.now());
+
+		return {
+			did: request.did,
+			handle: session.handle,
+			spaces: inventory.spaces.map((space) => space.uri),
+			repointed: [...plan.policies],
+		};
 	}
 
 	private async adoptWith(

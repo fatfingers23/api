@@ -1,0 +1,32 @@
+{
+	"name": "@colibri-social/rehome",
+	"version": "0.5.32",
+	"description": "colibri-rehome, the command line for moving a Space whose AppView is gone to another AppView.",
+	"type": "module",
+	"private": true,
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"colibri-source": "./src/index.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"bin": {
+		"colibri-rehome": "./dist/index.js"
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsc --build",
+		"clean": "tsc --build --clean"
+	},
+	"dependencies": {
+		"@clack/prompts": "catalog:",
+		"@colibri-social/community": "workspace:*",
+		"@colibri-social/identity": "workspace:*",
+		"@colibri-social/space": "workspace:*"
+	}
+}

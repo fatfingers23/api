@@ -6,7 +6,12 @@ import {
 	seedMember as seedMemberIn,
 	seedRole as seedRoleIn,
 } from "../test/heal-fixtures.js";
-import { DEFAULT_ROLE_PERMISSIONS, ensureDefaultRole, lowestRolePosition } from "./heal.js";
+import {
+	DEFAULT_ROLE_PERMISSIONS,
+	ensureDefaultRole,
+	lowestRolePosition,
+	recordOfferedDefaultsIfAbsent,
+} from "./heal.js";
 import { CommunityLoader, offeredDefaultsKey } from "./loader.js";
 import type { CommunityWriter, RecordWrite } from "./writes.js";
 
@@ -417,5 +422,25 @@ describe("ensureDefaultRole", () => {
 		expect(lowestRolePosition([])).toBe(0);
 		expect(lowestRolePosition([{ position: 1000 }])).toBe(0);
 		expect(lowestRolePosition([{ position: 1000 }, { position: 0 }])).toBe(-1);
+	});
+});
+
+describe("recordOfferedDefaultsIfAbsent", () => {
+	const loader = () => {
+		return new CommunityLoader({ db: database.db, tables: database.tables });
+	};
+
+	it("records the current defaults for a community that has no offered set", async () => {
+		await recordOfferedDefaultsIfAbsent(database, COMMUNITY);
+
+		expect(await loader().offeredDefaults(COMMUNITY)).toEqual([...DEFAULT_ROLE_PERMISSIONS]);
+	});
+
+	it("keeps an offered set that is already recorded", async () => {
+		await seedOffered(["thread.create"]);
+
+		await recordOfferedDefaultsIfAbsent(database, COMMUNITY);
+
+		expect(await loader().offeredDefaults(COMMUNITY)).toEqual(["thread.create"]);
 	});
 });

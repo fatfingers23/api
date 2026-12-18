@@ -79,6 +79,7 @@ const ROUTES: Readonly<Record<string, Route>> = {
 	[`${NS}.community.reorderCategories`]: community,
 	[`${NS}.community.setHostRateLimitKey`]: community,
 	[`${NS}.community.setMemberRoles`]: community,
+	[`${NS}.community.takeOver`]: "local",
 	[`${NS}.community.transferOwnership`]: community,
 	[`${NS}.community.unban`]: community,
 	[`${NS}.community.undismissApplication`]: community,
