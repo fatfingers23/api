@@ -531,6 +531,63 @@ describe("the catalog", () => {
 		]);
 	});
 
+	it("backfills a catalog that spans several pages and overwrites it on the next backfill", async () => {
+		const USER = "did:plc:user";
+		let version = "v1";
+
+		const record = (index: number) => {
+			return {
+				uri: `at://${USER}/${BLUEMOJI.item}/e${index}`,
+				cid: `cid-${index}-${version}`,
+				value: {
+					name: `:e${index}:`,
+					createdAt: NOW,
+					formats: { png_128: { ref: { $link: BLOB }, mimeType: "image/png", size: 1 } },
+				},
+			};
+		};
+
+		const first = Array.from({ length: 100 }, (_, index) => record(index));
+
+		const client = {
+			listPublicRecords: async (
+				_repo: string,
+				collection: string,
+				options: { cursor?: string },
+			) => {
+				if (collection !== BLUEMOJI.item) return { records: [] };
+
+				if (!options.cursor) {
+					return {
+						records: Array.from({ length: 100 }, (_, index) => record(index)),
+						cursor: "next",
+					};
+				}
+
+				return { records: [record(100), record(101), record(101)] };
+			},
+		} as unknown as PdsClient;
+
+		await backfillEmoji(ctx, USER, registry, client);
+
+		const before = await loadCatalog(ctx, USER, registry);
+
+		expect(before.emojis).toHaveLength(102);
+		expect(before.emojis.find((entry) => entry.name === "e0")?.cid).toBe(first[0]?.cid);
+
+		version = "v2";
+
+		await backfillEmoji(ctx, USER, registry, client);
+
+		const after = await loadCatalog(ctx, USER, registry);
+
+		expect(after.emojis).toHaveLength(102);
+
+		expect(new Set(after.emojis.map((entry) => entry.cid?.endsWith("-v2")))).toEqual(
+			new Set([true]),
+		);
+	});
+
 	it("reads a collection the PDS answers with 404 as empty", async () => {
 		const USER = "did:plc:user";
 

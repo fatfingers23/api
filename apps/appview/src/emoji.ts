@@ -1,7 +1,7 @@
 import { type EmojiRegistry, emojiRegistry } from "@colibri-social/emoji";
 import type { social } from "@colibri-social/lexicons";
 import { PdsClient, XrpcError } from "@colibri-social/space";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppContext } from "./context.js";
 
 type EmojiView = social.colibri.beta.emoji.defs.EmojiView;
@@ -64,112 +64,182 @@ const membershipKey = ({ tables }: AppContext["database"], key: RecordKey) => {
 	);
 };
 
-export const applyEmojiChange = async (
-	ctx: AppContext,
+type Tables = AppContext["database"]["tables"];
+type EmojiItemInsert = Tables["emojiItems"]["$inferInsert"];
+type EmojiPackInsert = Tables["emojiPacks"]["$inferInsert"];
+type EmojiMembershipInsert = Tables["emojiPackItems"]["$inferInsert"];
+
+type EmojiWrite = { key: RecordKey } & (
+	| { kind: "item"; row: EmojiItemInsert | null }
+	| { kind: "pack"; row: EmojiPackInsert | null }
+	| { kind: "membership"; row: EmojiMembershipInsert | null }
+);
+
+const emojiWriteOf = (
 	change: EmojiRecordChange,
-	registry: EmojiRegistry = emojiRegistry,
-): Promise<boolean> => {
+	registry: EmojiRegistry,
+	indexedAt: string,
+): EmojiWrite | null => {
 	const owned = registry.forCollection(change.collection);
 
-	if (!owned) return false;
+	if (!owned) return null;
 
-	const { db, tables } = ctx.database;
+	const key = { owner: change.owner, collection: change.collection, rkey: change.rkey };
 	const uri = emojiUri(change.owner, change.collection, change.rkey);
-	const indexedAt = new Date().toISOString();
 	const { provider, kind } = owned;
 
 	if (kind === "item") {
 		const parsed = change.value ? provider.parseItem(change.value) : null;
 
-		if (!parsed || !change.value) {
-			await db.delete(tables.emojiItems).where(itemKey(ctx.database, change));
+		if (!parsed || !change.value) return { kind, key, row: null };
 
-			return true;
-		}
-
-		const row = {
-			owner: change.owner,
-			collection: change.collection,
-			rkey: change.rkey,
-			provider: provider.id,
-			uri,
-			cid: change.cid ?? null,
-			name: parsed.name,
-			value: change.value,
-			indexedAt,
+		return {
+			kind,
+			key,
+			row: {
+				...key,
+				provider: provider.id,
+				uri,
+				cid: change.cid ?? null,
+				name: parsed.name,
+				value: change.value,
+				indexedAt,
+			},
 		};
-
-		await db
-			.insert(tables.emojiItems)
-			.values(row)
-			.onConflictDoUpdate({
-				target: [tables.emojiItems.owner, tables.emojiItems.collection, tables.emojiItems.rkey],
-				set: row,
-			});
-
-		return true;
 	}
 
 	if (kind === "pack") {
 		const parsed = change.value ? provider.parsePack?.(change.value) : null;
 
-		if (!parsed || !change.value) {
-			await db.delete(tables.emojiPacks).where(packKey(ctx.database, change));
+		if (!parsed || !change.value) return { kind, key, row: null };
 
-			return true;
-		}
-
-		const row = {
-			owner: change.owner,
-			collection: change.collection,
-			rkey: change.rkey,
-			provider: provider.id,
-			uri,
-			cid: change.cid ?? null,
-			value: change.value,
-			indexedAt,
+		return {
+			kind,
+			key,
+			row: {
+				...key,
+				provider: provider.id,
+				uri,
+				cid: change.cid ?? null,
+				value: change.value,
+				indexedAt,
+			},
 		};
-
-		await db
-			.insert(tables.emojiPacks)
-			.values(row)
-			.onConflictDoUpdate({
-				target: [tables.emojiPacks.owner, tables.emojiPacks.collection, tables.emojiPacks.rkey],
-				set: row,
-			});
-
-		return true;
 	}
 
 	const parsed = change.value ? provider.parseMembership?.(change.value) : null;
 
-	if (!parsed) {
-		await db.delete(tables.emojiPackItems).where(membershipKey(ctx.database, change));
+	if (!parsed) return { kind: "membership", key, row: null };
 
-		return true;
+	return {
+		kind: "membership",
+		key,
+		row: {
+			...key,
+			provider: provider.id,
+			pack: parsed.pack,
+			subject: parsed.subject,
+			createdAt: parsed.createdAt || indexedAt,
+		},
+	};
+};
+
+const incoming = (column: { name: string }) => {
+	return sql`excluded.${sql.identifier(column.name)}`;
+};
+
+const applyEmojiWrites = async (
+	database: AppContext["database"],
+	writes: readonly EmojiWrite[],
+): Promise<void> => {
+	const { db, tables } = database;
+	const latest = new Map<string, EmojiWrite>();
+
+	for (const write of writes) {
+		latest.set(`${write.key.owner} ${write.key.collection} ${write.key.rkey}`, write);
 	}
 
-	const row = {
-		owner: change.owner,
-		collection: change.collection,
-		rkey: change.rkey,
-		provider: provider.id,
-		pack: parsed.pack,
-		subject: parsed.subject,
-		createdAt: parsed.createdAt || indexedAt,
-	};
+	const items: EmojiItemInsert[] = [];
+	const packs: EmojiPackInsert[] = [];
+	const memberships: EmojiMembershipInsert[] = [];
 
-	await db
-		.insert(tables.emojiPackItems)
-		.values(row)
-		.onConflictDoUpdate({
-			target: [
-				tables.emojiPackItems.owner,
-				tables.emojiPackItems.collection,
-				tables.emojiPackItems.rkey,
-			],
-			set: row,
-		});
+	for (const write of latest.values()) {
+		if (write.kind === "item") {
+			if (write.row) items.push(write.row);
+			else await db.delete(tables.emojiItems).where(itemKey(database, write.key));
+		} else if (write.kind === "pack") {
+			if (write.row) packs.push(write.row);
+			else await db.delete(tables.emojiPacks).where(packKey(database, write.key));
+		} else if (write.row) {
+			memberships.push(write.row);
+		} else {
+			await db.delete(tables.emojiPackItems).where(membershipKey(database, write.key));
+		}
+	}
+
+	if (items.length > 0) {
+		await db
+			.insert(tables.emojiItems)
+			.values(items)
+			.onConflictDoUpdate({
+				target: [tables.emojiItems.owner, tables.emojiItems.collection, tables.emojiItems.rkey],
+				set: {
+					provider: incoming(tables.emojiItems.provider),
+					uri: incoming(tables.emojiItems.uri),
+					cid: incoming(tables.emojiItems.cid),
+					name: incoming(tables.emojiItems.name),
+					value: incoming(tables.emojiItems.value),
+					indexedAt: incoming(tables.emojiItems.indexedAt),
+				},
+			});
+	}
+
+	if (packs.length > 0) {
+		await db
+			.insert(tables.emojiPacks)
+			.values(packs)
+			.onConflictDoUpdate({
+				target: [tables.emojiPacks.owner, tables.emojiPacks.collection, tables.emojiPacks.rkey],
+				set: {
+					provider: incoming(tables.emojiPacks.provider),
+					uri: incoming(tables.emojiPacks.uri),
+					cid: incoming(tables.emojiPacks.cid),
+					value: incoming(tables.emojiPacks.value),
+					indexedAt: incoming(tables.emojiPacks.indexedAt),
+				},
+			});
+	}
+
+	if (memberships.length > 0) {
+		await db
+			.insert(tables.emojiPackItems)
+			.values(memberships)
+			.onConflictDoUpdate({
+				target: [
+					tables.emojiPackItems.owner,
+					tables.emojiPackItems.collection,
+					tables.emojiPackItems.rkey,
+				],
+				set: {
+					provider: incoming(tables.emojiPackItems.provider),
+					pack: incoming(tables.emojiPackItems.pack),
+					subject: incoming(tables.emojiPackItems.subject),
+					createdAt: incoming(tables.emojiPackItems.createdAt),
+				},
+			});
+	}
+};
+
+export const applyEmojiChange = async (
+	ctx: AppContext,
+	change: EmojiRecordChange,
+	registry: EmojiRegistry = emojiRegistry,
+): Promise<boolean> => {
+	const write = emojiWriteOf(change, registry, new Date().toISOString());
+
+	if (!write) return false;
+
+	await applyEmojiWrites(ctx.database, [write]);
 
 	return true;
 };
@@ -220,17 +290,24 @@ export const backfillEmoji = async (
 		for (let page = 0; page < BACKFILL_PAGES_MAX; page += 1) {
 			const result = await listOrEmpty(pds, owner, collection, cursor);
 
+			const indexedAt = new Date().toISOString();
+			const writes: EmojiWrite[] = [];
+
 			for (const record of result.records) {
 				const parsed = parseEmojiUri(record.uri);
 
 				if (!parsed) continue;
 
-				await applyEmojiChange(
-					ctx,
+				const write = emojiWriteOf(
 					{ owner, collection, rkey: parsed.rkey, cid: record.cid, value: record.value },
 					registry,
+					indexedAt,
 				);
+
+				if (write) writes.push(write);
 			}
+
+			await applyEmojiWrites(ctx.database, writes);
 
 			cursor = result.cursor;
 
