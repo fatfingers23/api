@@ -32,6 +32,7 @@ COPY apps/admin/package.json apps/admin/
 COPY apps/appview/package.json apps/appview/
 COPY apps/bridge/package.json apps/bridge/
 COPY apps/migrate/package.json apps/migrate/
+COPY apps/rehome/package.json apps/rehome/
 COPY packages/blobs/package.json packages/blobs/
 COPY packages/bridge-core/package.json packages/bridge-core/
 COPY packages/bridge-discord/package.json packages/bridge-discord/
